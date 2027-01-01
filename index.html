@@ -59,6 +59,49 @@
       text-decoration: none;
     }
     #fallback.show { display: inline-block; }
+    /* Google でログイン（v3.28）：下の帯。出している間は #app をその分だけ短くするので、ログイン画面の入力欄に重ならない */
+    #google-bar {
+      display: none;
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      box-sizing: border-box;
+      padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+      border-top: 1px solid #3a3a3a;
+      background: #141414;
+      color: #f4f4f1;
+      text-align: center;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+    #google-bar.show { display: block; }
+    #google-bar p { margin: 0 auto 10px; max-width: 480px; }
+    #google-bar p:last-child { margin-bottom: 0; }
+    #google-bar [hidden] { display: none; }
+    #google-bar button, #google-bar a { min-height: 44px; font: inherit; cursor: pointer; }
+    #google-start {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      box-sizing: border-box;
+      padding: 1px 6px;
+      width: 100%;
+      max-width: 380px;
+      border: 1px solid #747775;
+      border-radius: 8px;
+      background: #fff;
+      color: #1f1f1f;
+      font-weight: 600;
+      text-decoration: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none; /* 長押しの「新しいタブで開く」だと n を置けない */
+    }
+    #google-start[aria-disabled="true"] { opacity: .6; }
+    #google-start svg { width: 20px; height: 20px; flex: 0 0 auto; }
+    #google-close { padding: 0 16px; margin-bottom: 10px; border: 1px solid #747775; border-radius: 8px; background: transparent; color: inherit; }
   </style>
 </head>
 <body>
@@ -68,6 +111,218 @@
     <p id="loading-msg">読み込み中…</p>
     <a id="fallback" target="_blank" rel="noopener">ブラウザで開く</a>
   </div>
+  <div id="google-bar">
+    <p id="google-msg" role="status" hidden></p>
+    <button type="button" id="google-close" hidden>閉じる</button>
+    <a id="google-start" aria-disabled="true" hidden>
+      <svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>
+      <span>Google でログイン</span>
+    </a>
+  </div>
+  <script id="google-login">
+    // Google でログイン（v3.28）。取り決めは ツールのリポジトリの docs/引換券の取り決め.md
+    // ログイン窓口の URL（例 https://xxxx.workers.dev 。最後に / は付けない）。空の間は、この機能は無いのと同じ
+    var GOOGLE_GATEWAY = 'https://login-gateway.sasaki-04a.workers.dev';
+
+    var TaskDriveGoogle = (function () {
+      var KEY = 'taskdrive.google';          // { n, purpose, createdAt }。Google へ行っている間だけ置く
+      var LIFE_MS = 10 * 60 * 1000;
+      var TICKET_FORMAT = /^v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/;
+      var NONCE_FORMAT = /^[0-9a-f]{8,64}$/; // token-keeper と同じ形
+      var MSG_FAILED = 'Google でログインできませんでした。もう一度試すか、ID とパスワードでログインしてください。';
+      var MSG_LOST = 'Google でのログインを続けられませんでした。ふだん開いている画面（ホーム画面のアイコンなど）を開き直して、もう一度お試しください。ID とパスワードでもログインできます。';
+      var MSG_IN_APP = 'Google でログインするときは、Safari か Chrome で開いてください。';
+      var held = null; // Google から戻って受け取った引換券 { ticket, n, purpose }。1 回渡したら消す
+
+      function enabled() { return !!GOOGLE_GATEWAY; }
+
+      function storage() {
+        try { return window.localStorage; } catch (e) { return null; }
+      }
+
+      // 置いてある n を取り出して消す。無い・形が違う・10 分を過ぎていれば null
+      function takePending() {
+        var v = null;
+        try {
+          v = JSON.parse(storage().getItem(KEY));
+          storage().removeItem(KEY);
+        } catch (e) { return null; }
+        if (!v || typeof v.n !== 'string' || !/^[0-9a-f]{64}$/.test(v.n)) return null;
+        if (v.purpose !== 'login' && v.purpose !== 'link') return null;
+        var age = Date.now() - v.createdAt;
+        return age >= 0 && age <= LIFE_MS ? v : null;
+      }
+
+      // 開いたとき：Google から戻ったところなら # の中身を読み、すぐに URL から消す。出す文を返す（無ければ ''）
+      function readHash() {
+        var hash = String(window.location.hash || '');
+        if (!/^#g(t|err)=/.test(hash)) return '';
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        var pending = takePending();
+        if (hash.indexOf('#gt=') !== 0) return MSG_FAILED;
+        var ticket = hash.slice(4);
+        if (ticket.length > 4096 || !TICKET_FORMAT.test(ticket)) return MSG_FAILED;
+        if (!pending) return MSG_LOST; // 別のブラウザに戻った・時間がたった・自分で始めていない
+        held = { ticket: ticket, n: pending.n, purpose: pending.purpose };
+        return '';
+      }
+
+      function hex(bytes) {
+        return Array.prototype.map.call(bytes, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+      }
+
+      // n と、窓口の URL を作る。窓口へ渡すのは n のハッシュだけ
+      function prepare() {
+        var n = hex(window.crypto.getRandomValues(new Uint8Array(32)));
+        var ascii = new Uint8Array(n.split('').map(function (c) { return c.charCodeAt(0); }));
+        return window.crypto.subtle.digest('SHA-256', ascii).then(function (h) {
+          return { n: n, url: GOOGLE_GATEWAY + '/start?tool=taskdrive&h=' + hex(new Uint8Array(h)) };
+        });
+      }
+
+      // 窓口へ移る直前に n を置く（置けなければ例外）
+      function keep(n, purpose) {
+        storage().setItem(KEY, JSON.stringify({ n: n, purpose: purpose, createdAt: Date.now() }));
+      }
+
+      // n を作って置き、窓口へ移る（ツールの画面から頼まれる結び付け用）
+      function start(purpose) {
+        if (!enabled()) return Promise.resolve();
+        return prepare().then(function (p) {
+          keep(p.n, purpose);
+          window.location.assign(p.url);
+        });
+      }
+
+      // LINE などのアプリの中の画面か（分かる範囲で）。Google はこの中でのログインを断る
+      function isInApp(ua, standalone) {
+        if (/\bLine\/|FBAN|FBAV|Instagram|MicroMessenger|; wv\)/i.test(ua)) return true;
+        // iPhone・iPad：Safari・Chrome などには必ず Safari/ が付く。ホーム画面から開いたときには付かないので除く
+        return /iPhone|iPad|iPod/.test(ua) && !/Safari\//.test(ua) && !standalone;
+      }
+
+      // ツールの画面からの知らせに答える（相手の確認は token-keeper の受け口で済んでいる）。返事が無ければ null
+      function handle(data, ui) {
+        if (!enabled() || !data || typeof data !== 'object') return null;
+        if (data.type === 'taskdrive:getGoogleTicket') {
+          if (typeof data.nonce !== 'string' || !NONCE_FORMAT.test(data.nonce)) return null;
+          var h = held || { ticket: '', n: '', purpose: '' };
+          held = null;
+          return { type: 'taskdrive:googleTicket', nonce: data.nonce, ticket: h.ticket, n: h.n, purpose: h.purpose };
+        }
+        if (data.type === 'taskdrive:loginScreen') ui.loginScreen(data.visible === true);
+        // ログインのほうは、このページのボタンからだけ始める
+        if (data.type === 'taskdrive:startGoogle' && data.purpose === 'link') ui.start('link');
+        return null;
+      }
+
+      return { enabled: enabled, readHash: readHash, prepare: prepare, keep: keep, start: start, isInApp: isInApp, handle: handle,
+        MSG_FAILED: MSG_FAILED, MSG_LOST: MSG_LOST, MSG_IN_APP: MSG_IN_APP };
+    })();
+
+    // 下の帯（お知らせとボタン）
+    var TaskDriveGoogleBar = (function () {
+      if (!TaskDriveGoogle.enabled() || window.top !== window) return null;
+      var bar = document.getElementById('google-bar');
+      var msg = document.getElementById('google-msg');
+      var close = document.getElementById('google-close');
+      var button = document.getElementById('google-start');
+      var frame = document.getElementById('app');
+      var inApp = TaskDriveGoogle.isInApp(navigator.userAgent, navigator.standalone === true);
+      var login = false;
+      var notice = TaskDriveGoogle.readHash();
+
+      function draw() {
+        var text = notice || (login && inApp ? TaskDriveGoogle.MSG_IN_APP : '');
+        msg.textContent = text;
+        msg.hidden = !text;
+        close.hidden = !notice;
+        button.hidden = !login || inApp;
+        var show = !!text || !button.hidden;
+        bar.className = show ? 'show' : '';
+        // 帯の分だけツールの画面を短くする（下の安全域は帯が受け持つ）
+        frame.style.height = show ? 'calc(100% - ' + bar.offsetHeight + 'px)' : '';
+        frame.style.paddingBottom = show ? '0' : '';
+        prepare();
+      }
+
+      // ログインのボタンは普通のリンク。iPhone では、押してから移るまでに待ちが入ると扱いが変わることがあるので、
+      // n とハッシュは先に作っておき、押したときは n を置くだけにする
+      var timer = null;
+      var ready = null;      // 用意できた { n, url }。1 回押したら捨てる（n はここだけに置く）
+      var preparing = false;
+      var failed = false;    // 用意に失敗した。押せるように見せ、押されたら案内を出す
+      var busy = false;      // 窓口へ移っているところ
+
+      function paint() { button.setAttribute('aria-disabled', String(busy || !(ready || failed))); }
+
+      function prepare() {
+        if (login && !inApp && !ready && !preparing && !busy) {
+          preparing = true;
+          failed = false;
+          button.removeAttribute('href');
+          new Promise(function (resolve) { resolve(TaskDriveGoogle.prepare()); }).then(function (p) {
+            ready = p;
+            button.setAttribute('href', p.url);
+          }, function () { failed = true; }).then(function () {
+            preparing = false;
+            paint();
+          });
+        }
+        paint();
+      }
+
+      function enable() { busy = false; prepare(); }
+
+      function leave() {
+        busy = true;
+        paint();
+        clearTimeout(timer);
+        timer = setTimeout(enable, 8000); // 保険：移れなかったときに押せないままにしない
+        notice = '';
+      }
+
+      function press(event) {
+        var p = ready;
+        if (busy || !(p || failed)) { event.preventDefault(); return; }
+        ready = null;
+        try {
+          TaskDriveGoogle.keep(p.n, 'login'); // 用意に失敗していたら p が無く、ここで案内へ
+        } catch (e) {
+          event.preventDefault();
+          notice = TaskDriveGoogle.MSG_FAILED;
+          draw();
+          return;
+        }
+        leave(); // あとはリンクのまま移る
+      }
+
+      function start(purpose) {
+        if (inApp) { notice = TaskDriveGoogle.MSG_IN_APP; draw(); return; }
+        leave();
+        new Promise(function (resolve) { resolve(TaskDriveGoogle.start(purpose)); }).catch(function () {
+          enable();
+          notice = TaskDriveGoogle.MSG_FAILED;
+          draw();
+        });
+      }
+
+      close.addEventListener('click', function () { notice = ''; draw(); });
+      button.addEventListener('click', press);
+      window.addEventListener('resize', draw);
+      window.addEventListener('pageshow', enable); // Google の画面から「戻る」で戻ったとき
+      // iPhone のホーム画面から開いたとき：Google の画面が上に重なり、閉じると pageshow なしで戻る
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') enable();
+      });
+      // 開いたままのこのページに戻ってきたとき：読み込み直して、開いたときと同じ流れにする
+      window.addEventListener('hashchange', function () {
+        if (/^#g(t|err)=/.test(window.location.hash)) window.location.reload();
+      });
+      draw();
+      return { loginScreen: function (visible) { login = visible; draw(); }, start: start };
+    })();
+  </script>
   <script id="token-keeper">
     // ログイン状態の預かり（v3.8.1）
     // スマホでは埋め込んだツールの中の保存が起動のたびに消えることがあるため、ログイン状態（トークン）を
@@ -130,6 +385,11 @@
       var storage = null;
       try { storage = window.localStorage; } catch (e) { /* 使えない */ }
       var reply = TaskDriveTokenKeeper.handle(event.data, event.origin, storage);
+      // Google でログイン（v3.28）：窓口の URL が入っているときだけ、同じ確認を通った相手に答える
+      if (window.TaskDriveGoogleBar && TaskDriveTokenKeeper.SANDBOX_ORIGIN.test(event.origin)) {
+        if (reply) reply.google = true;
+        else reply = window.TaskDriveGoogle.handle(event.data, window.TaskDriveGoogleBar);
+      }
       if (reply) event.source.postMessage(reply, event.origin);
     });
   </script>
