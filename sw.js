@@ -1,7 +1,7 @@
 // タスクドライブ ランチャーの service worker
 // ランチャー本体（このフォルダのファイル）だけをキャッシュする。ネット優先で、つながらないときだけキャッシュを使う。
 // ツール本体（iframe の中）は別オリジンなので、ここでは一切扱わない。
-var CACHE = 'taskdrive-launcher-v2';
+var CACHE = 'taskdrive-launcher-v3';
 var SHELL = [
   './',
   './index.html',
@@ -36,7 +36,8 @@ self.addEventListener('fetch', function (event) {
     fetch(request).then(function (response) {
       if (response && response.ok) {
         var copy = response.clone();
-        caches.open(CACHE).then(function (cache) { cache.put(request, copy); });
+        // URL の ? と # より後ろは保存しない（# に Google のログインの引換券が付いていることがあるため）
+        caches.open(CACHE).then(function (cache) { cache.put(url.origin + url.pathname, copy); });
       }
       return response;
     }).catch(function () {
