@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="ログインの試し">
+  <title>ログインの試し</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="../icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" href="../icons/favicon.png">
+  <style>
+    body { margin: 0; padding: calc(24px + env(safe-area-inset-top)) 20px 32px; background: #fff; color: #1c1c1c; font: 18px/1.6 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+    main { max-width: 480px; margin: 0 auto; }
+    h1 { margin: 0 0 16px; font-size: 22px; }
+    #result { margin: 0 0 8px; font-size: 44px; font-weight: 700; line-height: 1.3; }
+    #result.ok { color: #12703a; }
+    #result.ng { color: #b3261e; }
+    #message { margin: 0 0 20px; }
+    dl { margin: 0 0 24px; border-top: 1px solid #ccc; }
+    dl div { display: flex; justify-content: space-between; gap: 16px; padding: 10px 0; border-bottom: 1px solid #ccc; }
+    dt { flex: 1; }
+    dd { margin: 0; font-weight: 700; text-align: right; }
+    button { width: 100%; padding: 16px; border: 0; border-radius: 8px; background: #1a56c4; color: #fff; font: inherit; font-weight: 700; }
+    button:disabled { background: #6b6b6b; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>ログインの試し</h1>
+    <p id="result" role="status"></p>
+    <p id="message"></p>
+    <dl id="steps"></dl>
+    <button id="start" type="button">Google でログインを試す</button>
+  </main>
+  <script>
+    (function () {
+      // ログイン窓口の URL（例 https://login-gateway.○○.workers.dev 。末尾の / は付けない）。空の間は「準備中」と出る
+      var GATEWAY = 'https://login-gateway.sasaki-04a.workers.dev';
+
+      var KEY = 'logintrial.pending';
+      var LIMIT_MS = 10 * 60 * 1000;
+      var button = document.getElementById('start');
+
+      // 引換券は、ほかの処理より先に読み取って、アドレスから消す
+      var hash = location.hash;
+      if (hash) history.replaceState(null, '', location.pathname + location.search);
+      var ticket = hash.indexOf('#gt=') === 0 ? hash.slice(4) : '';
+      var refused = hash === '#gerr=1';
+
+      function openedAs() {
+        var standalone = navigator.standalone === true || window.matchMedia('(display-mode: standalone)').matches;
+        return standalone ? 'ホーム画面' : 'ブラウザ';
+      }
+
+      function show(ok, title, message) {
+        var el = document.getElementById('result');
+        el.textContent = title;
+        el.className = ok === true ? 'ok' : ok === false ? 'ng' : '';
+        document.getElementById('message').textContent = message;
+      }
+
+      function step(name, value) {
+        var row = document.createElement('div');
+        var dt = document.createElement('dt');
+        var dd = document.createElement('dd');
+        dt.textContent = name;
+        dd.textContent = value;
+        row.appendChild(dt);
+        row.appendChild(dd);
+        document.getElementById('steps').appendChild(row);
+      }
+
+      function hex(bytes) {
+        return Array.prototype.map.call(bytes, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+      }
+
+      // 置いておいた n を取り出して消す（1回だけ使う）
+      function takePending() {
+        try {
+          var text = localStorage.getItem(KEY);
+          localStorage.removeItem(KEY);
+          var p = JSON.parse(text);
+          if (!p || !/^[0-9a-f]{64}$/.test(p.n)) return null;
+          var age = Date.now() - p.createdAt;
+          return { n: p.n, openedAs: p.openedAs, fresh: age >= 0 && age <= LIMIT_MS };
+        } catch (e) {
+          return null;
+        }
+      }
+
+      // 同じ画面（タブ）に戻ったかの目印。別の画面には引き継がれない
+      function takeSameScreen() {
+        try {
+          var same = sessionStorage.getItem(KEY) === '1';
+          sessionStorage.removeItem(KEY);
+          return same;
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function start() {
+        button.disabled = true;
+        show(null, '移動中', 'Google の画面へ移動しています…');
+        var n = hex(crypto.getRandomValues(new Uint8Array(32)));
+        crypto.subtle.digest('SHA-256', new TextEncoder().encode(n)).then(function (d) {
+          localStorage.setItem(KEY, JSON.stringify({ n: n, purpose: 'login', createdAt: Date.now(), openedAs: openedAs() }));
+          sessionStorage.setItem(KEY, '1');
+          location.assign(GATEWAY + '/start?tool=trial&h=' + hex(new Uint8Array(d)));
+        }).catch(function () {
+          show(false, '失敗', 'この画面では、記録を残すことができませんでした。');
+          button.disabled = false;
+        });
+      }
+
+      function verify(n) {
+        return fetch(GATEWAY + '/trial/verify', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          credentials: 'omit',
+          body: JSON.stringify({ ticket: ticket, n: n })
+        }).then(function (res) { return res.json(); }).then(function (r) { return r.ok === true ? 'できた' : '断られた'; }, function () { return 'つながらなかった'; });
+      }
+
+      function finish() {
+        var pending = takePending();
+        var same = takeSameScreen();
+        var now = openedAs();
+        step('始めたときの開き方', pending && pending.openedAs || '不明');
+        step('戻ってきたときの開き方', now);
+        step('Google から戻った', 'はい');
+        step('始めたときの記録', !pending ? '残っていない' : pending.fresh ? '残っていた' : '時間切れ');
+        step('同じ画面に戻った', same ? 'はい' : 'いいえ');
+        if (refused) {
+          step('本人の確認', 'できなかった');
+          show(false, '失敗', 'Google の画面で取り消したか、時間がかかりすぎた可能性があります。');
+          return;
+        }
+        if (!pending || !pending.fresh) {
+          step('本人の確認', '進めなかった');
+          show(false, '失敗', '始めたときの記録が使えなかったため、最後まで進めませんでした。');
+          return;
+        }
+        button.disabled = true;
+        show(null, '確認中', 'そのままお待ちください…');
+        verify(pending.n).then(function (result) {
+          button.disabled = false;
+          step('本人の確認', result);
+          if (result !== 'できた') show(false, '失敗', '戻ってくるところまでは進みましたが、最後の確認ができませんでした。');
+          else if (pending.openedAs !== now) show(false, '失敗', '本人の確認はできましたが、始めたときと違う画面に戻りました。');
+          else show(true, '成功', '最後まで進みました。');
+        });
+      }
+
+      if (!GATEWAY) {
+        button.disabled = true;
+        step('今の開き方', openedAs());
+        show(null, '準備中', 'まだ試せません。ご案内をお待ちください。');
+        return;
+      }
+      button.addEventListener('click', start);
+      // 「戻る」で前の画面のまま表示されたとき、もう一度押せるようにする
+      window.addEventListener('pageshow', function (e) {
+        if (!e.persisted) return;
+        button.disabled = false;
+        show(null, '', '下のボタンを押してください。');
+      });
+      if (ticket || refused) {
+        finish();
+      } else {
+        step('今の開き方', openedAs());
+        show(null, '', '下のボタンを押してください。');
+      }
+    })();
+  </script>
+</body>
+</html>
